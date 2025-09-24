@@ -1,0 +1,620 @@
+"""
+kolam_tool_v2_integrated.py
+
+Upgraded Kolam Analyzer & Recreator v2 (Integrated)
+- Image preprocessing & skeletonization
+- Skeleton -> graph conversion with robust edge tracing
+- Stroke ordering with angle-preserving DFS
+- Spline smoothing & resampling
+- Coordinates-mode: cycle detection + reconstruction
+- Guided-draw assistant with stroke similarity
+- Auto-animation & SVG export
+- Debug-friendly visualization
+
+Dependencies: numpy, matplotlib, opencv-python, scikit-image, scipy, networkx, pandas (optional)
+
+Author:Team Torque Tribes
+"""
+
+import os, math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import networkx as nx
+from scipy.spatial import KDTree, cKDTree
+from scipy.interpolate import splprep, splev
+import cv2
+
+# scikit-image for skeletonization
+try:
+    from skimage.morphology import skeletonize, remove_small_objects
+except ImportError:
+    skeletonize = None
+
+# ---------------------------
+# Dependency check
+# ---------------------------
+def check_deps():
+    missing = []
+    for pkg in ['numpy','matplotlib','cv2','scikit-image','scipy','networkx']:
+        try: __import__(pkg)
+        except ImportError: missing.append(pkg)
+    if missing:
+        print("Missing packages:", missing)
+        print("Install via pip: pip install " + " ".join(missing))
+
+# ---------------------------
+# I/O
+# ---------------------------
+def read_coords_from_csv(path):
+    pts=[]
+    with open(path,'r') as f:
+        for line in f:
+            line=line.strip()
+            if not line: continue
+            parts=line.replace(',', ' ').split()
+            if len(parts)>=2:
+                try: x,y=float(parts[0]), float(parts[1])
+                except: continue
+                pts.append((x,y))
+    return np.array(pts)
+
+# ---------------------------
+# Image preprocessing & skeletonization
+# ---------------------------
+def preprocess_image_for_skeleton(path, debug=False):
+    img=cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if img is None: raise FileNotFoundError(path)
+
+    h,w=img.shape
+    scale=1.0
+    if max(h,w)>1200:
+        scale=1200/max(h,w)
+        img=cv2.resize(img,(int(w*scale), int(h*scale)), interpolation=cv2.INTER_AREA)
+
+    img_blur=cv2.GaussianBlur(img,(3,3),0)
+    edges=cv2.Canny(img_blur, threshold1=50, threshold2=150)
+    kernel=np.ones((3,3),np.uint8)
+    clean=cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=1)
+
+    if skeletonize is None: raise RuntimeError("scikit-image required for skeletonization")
+    skel=skeletonize(clean>0)
+
+    if debug:
+        plt.figure(figsize=(8,4))
+        plt.subplot(1,2,1); plt.title('original'); plt.imshow(img,cmap='gray'); plt.axis('off')
+        plt.subplot(1,2,2); plt.title('skeleton'); plt.imshow(skel,cmap='gray'); plt.axis('off')
+        plt.show()
+    return skel, scale
+
+# ---------------------------
+# Skeleton -> Graph
+# ---------------------------
+def neighbors8(p): return [(p[0]+dx, p[1]+dy) for dx in (-1,0,1) for dy in (-1,0,1) if not (dx==0 and dy==0)]
+def skeleton_pixels(skel): return set(zip(*np.nonzero(skel)[::-1]))
+def compute_degrees(skel_pixels):
+    deg={}
+    for p in skel_pixels:
+        deg[p]=sum((n in skel_pixels) for n in neighbors8(p))
+    return deg
+
+def skeleton_to_graph(skel):
+    pts=skeleton_pixels(skel)
+    if not pts: return None
+    deg=compute_degrees(pts)
+    nodes=[p for p,d in deg.items() if d!=2]
+    if not nodes: nodes=[next(iter(pts))]
+    node_index={p:i for i,p in enumerate(nodes)}
+    edges=[]
+    visited=set()
+    for n in nodes:
+        for nb in neighbors8(n):
+            if nb not in pts: continue
+            edge_key=tuple(sorted((n,nb)))
+            if edge_key in visited: continue
+            path=[n,nb]; prev,cur=n,nb; visited.add(edge_key)
+            while True:
+                if cur in node_index:
+                    edges.append((node_index[n], node_index[cur], list(path)))
+                    break
+                nexts=[q for q in neighbors8(cur) if q in pts and q!=prev]
+                if not nexts:
+                    node_index[cur]=len(node_index); nodes.append(cur)
+                    edges.append((node_index[n], node_index[cur], list(path)))
+                    break
+                nxt=nexts[0]; edge_key=tuple(sorted((cur,nxt))); visited.add(edge_key)
+                path.append(nxt); prev,cur=cur,nxt
+    G=nx.Graph()
+    for i,p in enumerate(nodes): G.add_node(i,pos=p)
+    for a,b,path in edges:
+        w=np.linalg.norm(np.array(nodes[a])-np.array(nodes[b]))
+        G.add_edge(a,b,weight=w,pixels=path)
+    return G
+
+# ---------------------------
+# Stroke ordering
+# ---------------------------
+def angle_between(u,v):
+    du,dv=math.hypot(*u), math.hypot(*v)
+    if du==0 or dv==0: return 0
+    dot=max(-1,min(1,(u[0]*v[0]+u[1]*v[1])/(du*dv)))
+    return math.acos(dot)
+
+def order_edges_into_strokes(G):
+    edge_visited={tuple(sorted((u,v))):False for u,v in G.edges()}
+    strokes=[]; nodes_pos={n:np.array(G.nodes[n]['pos'],float) for n in G.nodes}
+    def next_neighbor(curr,prev):
+        best=None; best_angle=None; prev_vec=None
+        if prev is not None: prev_vec=nodes_pos[curr]-nodes_pos[prev]
+        for nb in G.neighbors(curr):
+            e=tuple(sorted((curr,nb)))
+            if edge_visited[e]: continue
+            vec=nodes_pos[nb]-nodes_pos[curr]
+            ang=0 if prev_vec is None else angle_between(prev_vec,vec)
+            if best is None or ang<best_angle: best,best_angle=nb,ang
+        return best
+    for comp in nx.connected_components(G):
+        H=G.subgraph(comp)
+        endpoints=[n for n,d in H.degree() if d==1]
+        starts=endpoints if endpoints else [list(comp)[0]]
+        for s in starts:
+            curr=s; prev=None; stroke_nodes=[curr]
+            while True:
+                nb=next_neighbor(curr,prev)
+                if nb is None: break
+                edge_visited[tuple(sorted((curr,nb)))]=True
+                prev,curr=curr,nb; stroke_nodes.append(curr)
+            if len(stroke_nodes)>=2:
+                pixel_path=[]
+                for i in range(len(stroke_nodes)-1):
+                    a,b=stroke_nodes[i],stroke_nodes[i+1]
+                    pixels=G.edges[a,b].get('pixels',[])
+                    if pixels and pixels[0]!=tuple(G.nodes[a]['pos']): pixels=list(reversed(pixels))
+                    pixel_path.extend(pixels[:-1])
+                pixel_path.append(tuple(G.nodes[stroke_nodes[-1]]['pos']))
+                strokes.append(pixel_path)
+    for u,v in list(G.edges()):
+        e=tuple(sorted((u,v)))
+        if not edge_visited[e]:
+            pixels=G.edges[u,v].get('pixels',[])
+            if pixels: strokes.append(pixels)
+            edge_visited[e]=True
+    return strokes
+
+# ---------------------------
+# Smoothing & Resampling
+# ---------------------------
+def resample_path(path_pixels, n=200):
+    pts = np.array(path_pixels, dtype=float)
+    if pts.shape[0] < 2:
+        return np.repeat(pts[:1], n, axis=0)
+    diff = np.diff(pts, axis=0)
+    mask = np.any(diff != 0, axis=1)
+    mask = np.concatenate([[True], mask])
+    pts = pts[mask]
+    if pts.shape[0] < 2:
+        return np.repeat(pts[:1], n, axis=0)
+    dists = np.sqrt(((pts[1:] - pts[:-1])**2).sum(axis=1))
+    cum = np.concatenate([[0.0], np.cumsum(dists)])
+    if cum[-1] == 0:
+        return np.repeat(pts[:1], n, axis=0)
+    t = cum / cum[-1]
+    tnew = np.linspace(0, 1, n)
+    x = np.interp(tnew, t, pts[:,0])
+    y = np.interp(tnew, t, pts[:,1])
+    return np.column_stack([x, y])
+
+def smooth_path_spline(path_pixels,s_factor=1.0,n_pts=200):
+    pts=np.array(path_pixels,float)
+    if pts.shape[0]<4: return resample_path(pts,n_pts)
+    try:
+        tck,u=splprep([pts[:,0],pts[:,1]],s=s_factor*len(pts))
+        out=splev(np.linspace(0,1,n_pts),tck)
+        return np.column_stack(out)
+    except: return resample_path(pts,n_pts)
+
+# ---------------------------
+# Coordinates-mode reconstruction
+# ---------------------------
+def estimate_grid_and_spacing(pts):
+    pts=np.array(pts)
+    if len(pts)<2: return {'avg_spacing':None,'grid_like':False}
+    tree=KDTree(pts); d,_=tree.query(pts,k=6)
+    nearest=[row[1] if len(row)>1 else np.inf for row in d]
+    avg_spacing=float(np.median(nearest))
+    qx,qy=np.round(pts[:,0]/avg_spacing), np.round(pts[:,1]/avg_spacing)
+    unique_pairs=len(set(zip(qx.astype(int),qy.astype(int))))
+    return {'avg_spacing':avg_spacing,'grid_like':unique_pairs/len(pts)>0.6}
+
+def build_proximity_graph(pts,radius_factor=1.5):
+    pts=np.array(pts); G=nx.Graph()
+    for i,p in enumerate(pts): G.add_node(i,pos=p)
+    if len(pts)<2: return G
+    info=estimate_grid_and_spacing(pts)
+    avg=info['avg_spacing'] if info['avg_spacing'] else np.mean(np.linalg.norm(pts-pts.mean(axis=0),axis=1))
+    tree=KDTree(pts); radius=avg*radius_factor
+    for i,p in enumerate(pts):
+        idxs=tree.query_ball_point(p,radius)
+        for j in idxs:
+            if j==i: continue
+            G.add_edge(i,j,weight=np.linalg.norm(pts[i]-pts[j]))
+    return G
+
+def reconstruct_from_coords(coords):
+    pts=np.array(coords)
+    G=build_proximity_graph(pts)
+    cycles=nx.cycle_basis(G)
+    strokes=[]
+    if cycles:
+        for cyc in cycles:
+            cyc_pts=np.array([G.nodes[n]['pos'] for n in cyc])
+            c=cyc_pts.mean(axis=0); angs=np.arctan2(cyc_pts[:,1]-c[1],cyc_pts[:,0]-c[0])
+            cyc_pts=cyc_pts[np.argsort(angs)]; cyc_pts=np.vstack([cyc_pts,cyc_pts[0]])
+            strokes.append(smooth_path_spline(cyc_pts,s_factor=0.2))
+    else: strokes.append(smooth_path_spline(pts[np.argsort(pts[:,1])],s_factor=0.5))
+    return strokes,G
+
+# ---------------------------
+# Visualization & Animation
+# ---------------------------
+def animate_strokes(strokes,pts_overlay=None,interval=80):
+    fig,ax=plt.subplots(figsize=(6,6)); ax.invert_yaxis(); ax.axis('off')
+    if pts_overlay is not None: ax.scatter(pts_overlay[:,0],pts_overlay[:,1],s=20,c='k')
+    lines=[ax.plot([],[],'-',linewidth=2)[0] for _ in strokes]
+    frames=[]
+    for si,s in enumerate(strokes):
+        L=s.shape[0]
+        for k in range(1,L+1): frames.append((si,k))
+    def init(): [ln.set_data([],[]) for ln in lines]; return lines
+    def update(i):
+        si,k=frames[i]; lines[si].set_data(strokes[si][:k,0],strokes[si][:k,1]); return [lines[si]]
+    ani=animation.FuncAnimation(fig,update,frames=len(frames),init_func=init,interval=interval,blit=True)
+    plt.show()
+    return ani
+
+# ---------------------------
+# Guided drawing
+# ---------------------------
+def stroke_similarity(target,drawn):
+    if len(drawn)<2 or len(target)<2: return float('inf')
+    t_tree=cKDTree(target); d_tree=cKDTree(drawn)
+    dd,_=t_tree.query(drawn); td,_=d_tree.query(target)
+    return (dd.mean()+td.mean())/2.0
+
+class GuidedCanvas:
+    def __init__(self,target_strokes,overlay_pts=None):
+        self.target_strokes=target_strokes; self.overlay_pts=overlay_pts
+        self.fig,self.ax=plt.subplots(figsize=(6,6)); self.ax.invert_yaxis(); self.ax.axis('off')
+        if overlay_pts is not None: self.ax.scatter(overlay_pts[:,0],overlay_pts[:,1],s=20,c='k')
+        self.current_stroke_index=0; self.drawn_strokes=[]
+        self.user_line=None; self._press=False; self._x=[]; self._y=[]
+        self.cid_press=self.fig.canvas.mpl_connect('button_press_event',self.on_press)
+        self.cid_release=self.fig.canvas.mpl_connect('button_release_event',self.on_release)
+        self.cid_move=self.fig.canvas.mpl_connect('motion_notify_event',self.on_move)
+        self.target_plot,self.ax.plot(target_strokes[0][:,0],target_strokes[0][:,1],'-',linewidth=3,alpha=0.6,color='orange')
+        self.ax.set_title('Draw the highlighted stroke (left-mouse). Close window when done.'); plt.show(block=False)
+    def on_press(self,event):
+        if event.button!=1 or event.inaxes!=self.ax: return
+        self._press=True; self._x=[event.xdata]; self._y=[event.ydata]
+        self.user_line,self.ax.plot(self._x,self._y,'-',linewidth=2,color='blue'); self.fig.canvas.draw_idle()
+    def on_move(self,event):
+        if not self._press or event.inaxes!=self.ax or event.xdata is None: return
+        self._x.append(event.xdata); self._y.append(event.ydata); self.user_line.set_data(self._x,self._y); self.fig.canvas.draw_idle()
+    def on_release(self,event):
+        if event.button!=1: return; self._press=False
+        if len(self._x)<5: 
+            if self.user_line: self.user_line.remove(); self.user_line=None
+            return
+        drawn=np.column_stack([self._x,self._y]); self.drawn_strokes.append(drawn)
+        targ=self.target_strokes[self.current_stroke_index]; score=stroke_similarity(targ,drawn)
+        print(f"Stroke {self.current_stroke_index+1}/{len(self.target_strokes)} similarity: {score:.2f}")
+        if score<10:
+            print("Good match — moving to next stroke"); self.current_stroke_index+=1
+            if self.current_stroke_index<len(self.target_strokes):
+                self.target_plot.set_data(self.target_strokes[self.current_stroke_index][:,0],
+                                          self.target_strokes[self.current_stroke_index][:,1])
+            else: print("All strokes drawn — close window to finish")
+        else: print("Mismatch — try again"); self.fig.canvas.draw_idle()
+    def close(self): plt.close(self.fig)
+from scipy.spatial import procrustes
+
+class GuidedCanvasAdaptive:
+    def __init__(self, target_strokes, overlay_pts=None, pattern_type=None):
+        self.target_strokes = target_strokes
+        self.overlay_pts = overlay_pts
+        self.pattern_type = pattern_type
+
+        self.fig, self.ax = plt.subplots(figsize=(6,6))
+        self.ax.invert_yaxis(); self.ax.axis('off')
+        if overlay_pts is not None:
+            self.ax.scatter(overlay_pts[:,0], overlay_pts[:,1], s=20, c='k')
+        
+        self.current_stroke_index = 0
+        self.drawn_strokes = []
+        self.user_line = None
+        self._press = False
+        self._x, self._y = [], []
+
+        # Connect events
+        self.cid_press = self.fig.canvas.mpl_connect('button_press_event', self.on_press)
+        self.cid_release = self.fig.canvas.mpl_connect('button_release_event', self.on_release)
+        self.cid_move = self.fig.canvas.mpl_connect('motion_notify_event', self.on_move)
+
+        # Initial target stroke highlighted
+        self.target_plot, = self.ax.plot(target_strokes[0][:,0], target_strokes[0][:,1], 
+                                         '-', linewidth=3, alpha=0.6, color='orange')
+
+        self.ax.set_title(f'Draw stroke {self.current_stroke_index+1}/{len(target_strokes)} - Pattern: {pattern_type}')
+        plt.show(block=False)
+
+    def on_press(self, event):
+        if event.button != 1 or event.inaxes != self.ax: return
+        self._press = True
+        self._x = [event.xdata]
+        self._y = [event.ydata]
+        self.user_line, = self.ax.plot(self._x, self._y, '-', linewidth=2, color='blue')
+        self.fig.canvas.draw_idle()
+
+    def on_move(self, event):
+        if not self._press or event.inaxes != self.ax or event.xdata is None: return
+        self._x.append(event.xdata)
+        self._y.append(event.ydata)
+        self.user_line.set_data(self._x, self._y)
+        self.fig.canvas.draw_idle()
+
+    def on_release(self, event):
+        if event.button != 1: return
+        self._press = False
+        if len(self._x) < 5:
+            if self.user_line: self.user_line.remove(); self.user_line = None
+            return
+
+        drawn = np.column_stack([self._x, self._y])
+        target = self.target_strokes[self.current_stroke_index]
+
+        # --- Adaptive stroke correction using Procrustes ---
+        try:
+            mtx1, mtx2, disparity = procrustes(target, drawn)
+            corrected = mtx2 * (np.max(target) - np.min(target)) + np.min(target)
+        except:
+            corrected = drawn
+            disparity = stroke_similarity(target, drawn)
+
+        self.drawn_strokes.append(corrected)
+        self.user_line.set_data(corrected[:,0], corrected[:,1])
+        self.user_line.set_color('green')  # corrected stroke highlighted
+        self.fig.canvas.draw_idle()
+
+        print(f"Stroke {self.current_stroke_index+1}/{len(self.target_strokes)} similarity (after correction): {disparity:.2f}")
+
+        # Move to next stroke if match is good
+        if disparity < 0.05:  # threshold can be tuned
+            print("Good match — moving to next stroke")
+            self.current_stroke_index += 1
+            if self.current_stroke_index < len(self.target_strokes):
+                self.target_plot.set_data(self.target_strokes[self.current_stroke_index][:,0],
+                                          self.target_strokes[self.current_stroke_index][:,1])
+                self.ax.set_title(f'Draw stroke {self.current_stroke_index+1}/{len(self.target_strokes)} - Pattern: {self.pattern_type}')
+            else:
+                print("All strokes drawn — close window to finish")
+        else:
+            print("Mismatch — try again")
+    
+    def close(self): plt.close(self.fig)
+
+# ---------------------------
+# Design analysis for SVG export
+# ---------------------------
+def analyze_design(pts, strokes, G):
+    if pts is None or len(pts)==0: return "No dots detected"
+    pts=np.array(pts)
+    center=np.mean(pts,axis=0)
+    dist_to_center=np.linalg.norm(pts-center,axis=1)
+    center_score=np.mean(dist_to_center)
+    x_sym=np.mean(np.abs(pts[:,0]-center[0]))
+    y_sym=np.mean(np.abs(pts[:,1]-center[1]))
+    diag_sym=np.mean(np.abs((pts[:,0]-center[0])-(pts[:,1]-center[1])))
+    symmetry_score=(x_sym+y_sym+diag_sym)/3.0
+    n_cycles=len(nx.cycle_basis(G)) if G else 0
+    longest=max([np.sum(np.linalg.norm(np.diff(s,axis=0),axis=1)) for s in strokes]) if strokes else 0
+    info=estimate_grid_and_spacing(pts)
+    spacing=info['avg_spacing']
+    grid_like=info['grid_like']
+    summary=f"Center deviation: {center_score:.2f} px\nSymmetry score: {symmetry_score:.2f} px\n"
+    summary+=f"Cycles: {n_cycles}\nLongest stroke: {longest:.2f} px\nGrid-like: {grid_like} (spacing {spacing:.2f})"
+    return summary
+# ---------------------------
+# Enhanced SVG export with annotated analysis
+# ---------------------------
+def save_svg_with_annotated_analysis(strokes, pts, G, filename):
+    fig, ax = plt.subplots(figsize=(8,8))
+    
+    # Plot strokes
+    for s in strokes: ax.plot(s[:,0], s[:,1], linewidth=2, color='black', label='_nolegend_')
+    
+    # Plot dots
+    if pts is not None: ax.scatter(pts[:,0], pts[:,1], s=20, c='k', label='Kolam dots')
+    
+    # Plot center
+    center = np.mean(pts, axis=0)
+    ax.scatter([center[0]], [center[1]], s=80, c='red', marker='o', label='Center')
+    
+    # Draw axes lines
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    ax.plot([xlim[0], xlim[1]], [center[1], center[1]], '--', c='green', alpha=0.5, label='Horizontal axis')
+    ax.plot([center[0], center[0]], [ylim[0], ylim[1]], '--', c='blue', alpha=0.5, label='Vertical axis')
+    ax.plot([xlim[0], xlim[1]], [ylim[0], ylim[1]], '--', c='purple', alpha=0.3, label='Diagonal axis')
+    ax.plot([xlim[0], xlim[1]], [ylim[1], ylim[0]], '--', c='purple', alpha=0.3, label='_nolegend_')
+    
+    # Highlight cycles
+    if G is not None:
+        cycles = nx.cycle_basis(G)
+        colors = ['orange','cyan','magenta','yellow']
+        #for i, cyc in enumerate(cycles):
+            #cyc_pts = np.array([G.nodes[n]['pos'] for n in cyc])
+            #ax.fill(cyc_pts[:,0], cyc_pts[:,1], color=colors[i % len(colors)], alpha=0.2, label=f'Cycle {i+1}')
+    
+    # Highlight longest stroke
+    if strokes:
+        lengths = [np.sum(np.linalg.norm(np.diff(s, axis=0), axis=1)) for s in strokes]
+        longest_idx = np.argmax(lengths)
+        ax.plot(strokes[longest_idx][:,0], strokes[longest_idx][:,1], linewidth=3, c='white', alpha=0.7, label='Longest stroke')
+    
+    # Invert y-axis and remove frame
+    ax.invert_yaxis()
+    ax.axis('off')
+    
+    # Design analysis text
+    analysis_text = analyze_design(pts, strokes, G)
+    
+    # Add bolded design principle(s) with justification
+    principles = [
+        ("Symmetry", "Kolam shows radial and diagonal symmetry around center."),
+        ("Grid-like spacing", "Dots form an approximate grid guiding strokes."),
+        ("Cycle usage", "Closed loops are used to create continuous patterns."),
+        ("Longest stroke", "Indicates the primary stroke connecting multiple dots.")
+    ]
+    
+    y_text = 0.02
+    ax.text(0.02, y_text, "Design Principles (bold):", transform=ax.transAxes, fontsize=8, fontweight='bold', color='black', va='bottom', ha='left')
+    for name, desc in principles:
+        y_text += 0.03
+        ax.text(0.02, y_text, f"{name}: {desc}", transform=ax.transAxes, fontsize=7, va='bottom', ha='left', color='black')
+    
+    # Add summary at the bottom left
+    ax.text(0.02, y_text+0.05, analysis_text, transform=ax.transAxes, fontsize=6, va='bottom', ha='left', color='red')
+    
+    # Add legend for visual elements
+    ax.legend(loc='upper right', fontsize=7)
+    
+    # Save SVG
+    fig.savefig(filename, bbox_inches='tight')
+    plt.close(fig)
+    print("Saved annotated SVG with full visual analysis:", filename)
+
+
+
+# ---------------------------
+# Interactive flow
+# ---------------------------
+"""def analyze_and_recreate_interactive_v2():
+    check_deps(); print("Kolam Analyzer & Recreator v2")
+    mode=input('(1) Image  (2) CSV  (3) Manual coords -> choose: ').strip()
+    pts=None; strokes=None; G=None
+    if mode=='1':
+        path=input('Enter image path: ').strip(); skel,scale=preprocess_image_for_skeleton(path,debug=True)
+        G=skeleton_to_graph(skel)
+        if G is None: print("No skeleton found"); return
+        raw_strokes=order_edges_into_strokes(G)
+        strokes=[smooth_path_spline(p,s_factor=0.3,n_pts=250) for p in [np.array(sp) for sp in raw_strokes]]
+        pts=np.array([G.nodes[n]['pos'] for n in G.nodes])
+    elif mode=='2':
+        path=input('Enter CSV path: ').strip(); coords=read_coords_from_csv(path)
+        strokes,G=reconstruct_from_coords(coords); pts=coords
+    else:
+        print("Enter coordinates x y per line, empty to finish:"); coords=[]
+        while True:
+            ln=input()
+            if ln.strip()=='': break
+            coords.append(tuple(map(float,ln.replace(',',' ').split())))
+        strokes,G=reconstruct_from_coords(np.array(coords)); pts=np.array(coords)
+    if pts is not None and len(pts)>0:
+        info=estimate_grid_and_spacing(pts)
+        print(f"Dots: {len(pts)}, avg spacing: {info['avg_spacing']:.2f}, grid-like: {info['grid_like']}")
+        print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges"); print(f"Planned strokes: {len(strokes)}")
+    # Combined stroke plotting
+    plt.figure(figsize=(6,6))
+    for s in strokes: plt.plot(s[:,0],s[:,1],'-',linewidth=2)
+    if pts is not None: plt.scatter(pts[:,0],pts[:,1],s=10,c='k')
+    plt.gca().invert_yaxis(); plt.axis('off'); plt.title('Recreated Kolam'); plt.show()
+    ans = input('Action: (1) Guided draw  (2) Auto-animate  (3) Save SVG  (0) Exit -> choose: ').strip()
+    if ans == '0':
+        return
+    if ans == '1':
+        canvas = GuidedCanvas(strokes, overlay_pts=pts)
+        plt.show(block=True)
+    if ans == '2':
+        animate_strokes(strokes, pts_overlay=pts)
+    if ans == '3':
+        out = input('Output SVG filename (e.g. kolam_out.svg): ').strip()
+        save_svg_with_annotated_analysis(strokes, pts, G, out)
+
+    print("Done.")
+
+# ---------------------------
+# Entrypoint
+# ---------------------------
+if __name__=='__main__':
+    try: analyze_and_recreate_interactive_v2()
+    except Exception as e:
+        print("Error:", e); import traceback; traceback.print_exc()"""
+# ---------------------------
+# Interactive flow v3 with Adaptive Guided Drawing
+# ---------------------------
+def analyze_and_recreate_interactive_v3():
+    check_deps(); print("Kolam Analyzer & Recreator v3 (Adaptive Guided Drawing)")
+
+    mode=input('(1) Image  (2) CSV  (3) Manual coords -> choose: ').strip()
+    pts=None; strokes=None; G=None
+    predicted_pattern = "Unknown"
+
+    if mode=='1':
+        path=input('Enter image path: ').strip()
+        skel, scale = preprocess_image_for_skeleton(path, debug=True)
+        G = skeleton_to_graph(skel)
+        if G is None: print("No skeleton found"); return
+        raw_strokes = order_edges_into_strokes(G)
+        strokes = [smooth_path_spline(p,s_factor=0.3,n_pts=250) for p in [np.array(sp) for sp in raw_strokes]]
+        pts = np.array([G.nodes[n]['pos'] for n in G.nodes])
+    elif mode=='2':
+        path=input('Enter CSV path: ').strip(); coords=read_coords_from_csv(path)
+        strokes, G = reconstruct_from_coords(coords); pts = coords
+    else:
+        print("Enter coordinates x y per line, empty to finish:")
+        coords=[]
+        while True:
+            ln=input()
+            if ln.strip()=='': break
+            coords.append(tuple(map(float,ln.replace(',',' ').split())))
+        strokes, G = reconstruct_from_coords(np.array(coords)); pts = np.array(coords)
+
+    # Optional: Simple pattern classification based on symmetry / cycles
+    if pts is not None:
+        info = estimate_grid_and_spacing(pts)
+        n_cycles = len(nx.cycle_basis(G)) if G else 0
+        if info['grid_like'] and n_cycles>0: predicted_pattern = "Radial-Grid"
+        elif n_cycles>0: predicted_pattern = "Radial"
+        elif info['grid_like']: predicted_pattern = "Grid"
+        else: predicted_pattern = "Free-form"
+
+        print(f"Dots: {len(pts)}, avg spacing: {info['avg_spacing']:.2f}, grid-like: {info['grid_like']}")
+        print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+        print(f"Planned strokes: {len(strokes)}, Predicted pattern: {predicted_pattern}")
+
+    # Combined stroke plotting preview
+    plt.figure(figsize=(6,6))
+    for s in strokes: plt.plot(s[:,0],s[:,1],'-',linewidth=2)
+    if pts is not None: plt.scatter(pts[:,0],pts[:,1],s=10,c='k')
+    plt.gca().invert_yaxis(); plt.axis('off'); plt.title('Recreated Kolam'); plt.show()
+
+    # Action selection
+    ans = input('Action: (1) Adaptive Guided Draw  (2) Auto-animate  (3) Save SVG  (0) Exit -> choose: ').strip()
+    if ans == '0': return
+    if ans == '1':
+        canvas = GuidedCanvasAdaptive(strokes, overlay_pts=pts, pattern_type=predicted_pattern)
+        plt.show(block=True)
+    if ans == '2':
+        animate_strokes(strokes, pts_overlay=pts)
+    if ans == '3':
+        out = input('Output SVG filename (e.g. kolam_out.svg): ').strip()
+        save_svg_with_annotated_analysis(strokes, pts, G, out)
+
+    print("Done.")
+
+# ---------------------------
+# Entrypoint
+# ---------------------------
+if __name__=='__main__':
+    try: analyze_and_recreate_interactive_v3()
+    except Exception as e:
+        print("Error:", e); import traceback; traceback.print_exc()
